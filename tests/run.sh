@@ -7,7 +7,7 @@ W="env -i PATH=/usr/bin:/bin HOME=$P WINEDEBUG=-all WINEPREFIX=$P/wine DISPLAY=:
 timeout 200 $W wineboot -i
 OK=0
 for ini in "" "UndoKey=337"; do   # 337 = Ctrl+Q
-    T=$(mktemp -d); cp lftest.exe "$T"; printf '[LayoutFix]\r\nRussian=1\r\n%s\r\n' "$ini" > "$T/settings.ini"
+    T=$(mktemp -d); cp lftest.exe "$T"; printf '[LayoutFix]\r\nRussian=1\r\nTypos=1\r\nWelcomed=1\r\n%s\r\n' "$ini" > "$T/settings.ini"
     (cd "$T" && exec $W wine lftest.exe) & sleep 20   # значок у треї спершу забирає фокус
     timeout 500 $W wine typing_test.exe ${ini:+ctrl} | tee typing_test.log
     $W wineserver -k; sleep 1

@@ -2,8 +2,11 @@
 // Не залежить від Windows, тому перевіряється окремо.
 #pragma once
 #include <cstdint>
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -25,6 +28,12 @@ inline char16_t low(char16_t c) {
     if (c == 0x2019 || c == 0x2BC) return u'\'';
     return c;
 }
+inline char16_t upc(char16_t c) {
+    if ((c >= u'a' && c <= u'z') || (c >= 0x430 && c <= 0x44F)) return c - 32;
+    if (c >= 0x450 && c <= 0x45F) return c - 80;
+    return c == 0x491 ? 0x490 : c;
+}
+inline bool isUp(char16_t c) { return low(c) != c && c != 0x2019 && c != 0x2BC; }
 inline bool latin(char16_t c) { return c >= u'a' && c <= u'z'; }
 inline bool cyr(char16_t c) { return (c >= 0x430 && c <= 0x45F) || c == 0x491; }
 
@@ -237,5 +246,112 @@ struct Engine {
             if (v > top) { top = v; best = (int)i; }
         }
         return best;
+    }
+
+    // ------------------------------------------------------------ одруківки
+    // Слово, за яке можна ручатися: достатньо часте і (для української) є в повному словнику.
+    int solid(int lang, const WStr& w) const {
+        int f = dict.freq(lang, w);
+        return f >= 32 && (lang != L_UK || dict.form(w)) ? f : 0;
+    }
+    static bool adjacent(int lang, char16_t x, char16_t y) {  // сусідні клавіші або літери, які часто плутають
+        static const char16_t* en[] = {u"qwertyuiop", u"asdfghjkl;", u"zxcvbnm,./"};
+        static const char16_t* uk[] = {u"йцукенгшщзхї", u"фівапролджє'", u"ячсмитьбю. "};
+        static const char16_t* ru[] = {u"йцукенгшщзхъ", u"фывапролджэё", u"ячсмитьбю. "};
+        auto rows = lang == L_EN ? en : lang == L_RU ? ru : uk;
+        int xr = -1, xc = 0, yr = -1, yc = 0;
+        for (int r = 0; r < 3; r++) for (int c = 0; rows[r][c]; c++) {
+            if (rows[r][c] == x) { xr = r; xc = c; }
+            if (rows[r][c] == y) { yr = r; yc = c; }
+        }
+        if (xr < 0 || yr < 0) return false;
+        if (xr == yr) return abs(xc - yc) == 1;
+        if (yr < xr) { std::swap(xr, yr); std::swap(xc, yc); }
+        return yr - xr == 1 && (xc == yc || xc == yc + 1);
+    }
+
+    // Поширені англійські помилки: вони такі часті, що трапляються навіть у словниках.
+    static const std::unordered_map<WStr, WStr>& classics() {
+        static const std::unordered_map<WStr, WStr> m = [] {
+            std::unordered_map<WStr, WStr> r; WStr a, w; bool second = false;
+            for (const char16_t* p = u"teh the adn and hte the taht that waht what wiht with jsut just knwo know recieve receive recieved received becuase because beacuse because beleive believe thier their freind friend freinds friends wich which adress address seperate separate definately definitely occured occurred untill until tommorow tomorrow tommorrow tomorrow goverment government enviroment environment begining beginning beggining beginning buisness business calender calendar collegue colleague comming coming commitee committee dissapointed disappointed existance existence foriegn foreign happend happened immediatly immediately independant independent knowlege knowledge neccessary necessary necesary necessary occassion occasion posession possession prefered preferred probaly probably recomend recommend refered referred relevent relevant succesful successful sucessful successful suprise surprise truely truly wierd weird writting writing arguement argument accomodate accommodate acheive achieve agressive aggressive apparantly apparently embarassed embarrassed maintainance maintenance publically publicly langauge language soem some abotu about peopel people";; p++) {
+                if (*p && *p != u' ') { w += *p; continue; }
+                if (second) r[a] = w; else a = w;
+                second = !second; w.clear();
+                if (!*p) return r;
+            }
+        }();
+        return m;
+    }
+
+    // Виправляє лише очевидне: незнайоме слово, від якого рівно один крок до одного частого слова.
+    bool fixTypo(const WStr& old, int lang, WStr& out) const {
+        WStr a = core(old);
+        if (a.size() < 3 || a.size() > 24 || !wordOf(lang, a) || a.find(u'-') != WStr::npos || a.find(u'\'') != WStr::npos) return false;
+        size_t at = 0;  // де починається слово серед розділових знаків
+        while (at < old.size() && low(old[at]) != a[0]) at++;
+        if (at + a.size() > old.size()) return false;
+        size_t ups = 0; for (size_t i = 0; i < a.size(); i++) ups += isUp(old[at + i]);
+        bool cap = ups == 1 && isUp(old[at]);
+        if (ups && !cap) return false;  // абревіатури, коди, змішаний регістр
+        if (words.count(a) || exceptions.count(a)) return false;
+        if (lang == L_EN) {
+            auto c = classics().find(a);
+            if (c != classics().end() && !exceptions.count(c->second)) {
+                WStr w = c->second; if (cap) w[0] = upc(w[0]);
+                out = old.substr(0, at) + w + old.substr(at + a.size());
+                return true;
+            }
+        }
+        if (a.size() < 5 || known(lang, a) || dict.freq(lang, a) >= 10) return false;
+        if (lang != L_EN && (dict.form(a) || dict.freq(L_RU, a) >= 20 || dict.freq(L_UK, a) >= 15)) return false;
+        double best = 0, second = 0; WStr win;
+        auto tryIt = [&](const WStr& w, int bonus) {
+            int f = solid(lang, w);
+            if (!f || exceptions.count(w)) return;
+            double v = f + bonus;
+            if (w == win) { best = std::max(best, v); return; }
+            if (v > best) { second = best; best = v; win = w; } else second = std::max(second, v);
+        };
+        static const WStr abcEn = u"abcdefghijklmnopqrstuvwxyz", abcUk = u"абвгґдеєжзиіїйклмнопрстуфхцчшщьюя", abcRu = u"абвгдеёжзийклмнопрстуфхцчшщъыьэюя";
+        const WStr& abc = lang == L_EN ? abcEn : lang == L_RU ? abcRu : abcUk;
+        size_t n = a.size();
+        for (size_t i = 0; i + 1 < n; i++) if (a[i] != a[i + 1]) { WStr w = a; std::swap(w[i], w[i + 1]); tryIt(w, 14); }
+        if (!cap) {  // незнайоме слово з великої літери - часто ім'я чи назва
+            for (size_t i = 0; i < n; i++) {
+                bool twin = (i && a[i] == a[i - 1]) || (i + 1 < n && a[i] == a[i + 1]);
+                bool slip = (i && adjacent(lang, a[i], a[i - 1])) || (i + 1 < n && adjacent(lang, a[i], a[i + 1]));
+                WStr w = a; w.erase(i, 1); if (w.size() >= 4 && (twin || slip) && i) tryIt(w, twin ? 12 : 4);
+            }
+            for (size_t i = 1; i <= n; i++) for (char16_t c : abc) { WStr w = a; w.insert(i, 1, c); tryIt(w, a[i - 1] == c ? 8 : i == n ? -4 : 4); }
+            for (size_t i = 1; i < n; i++) for (char16_t c : abc) if (c != a[i] && adjacent(lang, a[i], c)) { WStr w = a; w[i] = c; tryIt(w, i + 2 >= n ? -4 : 3); }
+        }
+        if (win.empty() || best < TY_MIN || best - second < TY_GAP) return false;
+        if (cap) win[0] = upc(win[0]);
+        out = old.substr(0, at) + win + old.substr(at + n);
+        return true;
+    }
+    double TY_MIN = 38, TY_GAP = 12;
+
+    // Регістр: "пРИВІТ" -> "Привіт"; далі по колу: ПРИВІТ -> привіт -> Привіт -> ПРИВІТ.
+    static WStr nextCase(const WStr& s, bool* capsLock = nullptr) {
+        size_t up = 0, lo = 0, inv = 0; bool prevLetter = false, startLow = false;
+        for (char16_t c : s) {
+            bool U = isUp(c), L = !U && upc(c) != c, letter = U || L;
+            up += U; lo += L;
+            if (letter && !prevLetter) startLow = L; else if (U && startLow) { inv++; startLow = false; }
+            prevLetter = letter || c == u'\'' || c == 0x2019;
+        }
+        bool swap = inv && up > lo;
+        if (capsLock) *capsLock = swap || (up > 1 && !lo);
+        WStr r; bool first = true;
+        for (char16_t c : s) {
+            bool letter = isUp(c) || upc(c) != c;
+            if (swap) r += isUp(c) ? low(c) : upc(c);
+            else if (up && !lo) r += up == 1 && s.size() == 1 ? low(c) : isUp(c) ? low(c) : c;
+            else if (!up) { r += first && letter ? upc(c) : c; if (letter) first = false; }
+            else r += upc(c);
+        }
+        return r;
     }
 };

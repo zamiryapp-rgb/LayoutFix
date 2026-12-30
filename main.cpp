@@ -36,6 +36,7 @@ static std::wstring g_dir, g_exe;
 static bool g_elevated;
 
 static WStr u16(const std::wstring& s) { return WStr(s.begin(), s.end()); }
+static std::wstring wide(const WStr& s) { return std::wstring(s.begin(), s.end()); }
 static int prim(HKL h) { return (int)((UINT_PTR)h & 0x3FF); }
 
 // ---------------------------------------------------------------- вікна та розкладки
@@ -94,9 +95,13 @@ static bool ignoreInjected(DWORD flags) { return flags & LLKHF_INJECTED; }
 
 // ---------------------------------------------------------------- налаштування (settings.ini)
 struct Hot { DWORD vk; int mods; };  // mods: 1 Ctrl, 2 Alt, 4 Shift, 8 Win; vk 0 = немає
-static std::atomic<Hot> g_undoKey{Hot{VK_F1, 0}}, g_pauseKey{Hot{VK_F2, 0}};
-static std::atomic<bool> g_russian{false}, g_autoUpdate{true}, g_capture{false};
-static std::atomic<HWND> g_dlg{0};
+enum { K_UNDO, K_PAUSE, K_CONVERT, K_CASE, K_COUNT };
+static const struct { const wchar_t *ini, *title; Hot def; } KEYS[K_COUNT] = {
+    {L"UndoKey", L"Скасувати виправлення", {VK_F1, 0}}, {L"PauseKey", L"Пауза / продовжити", {VK_F2, 0}},
+    {L"ConvertKey", L"Змінити розкладку тексту", {VK_F8, 0}}, {L"CaseKey", L"Змінити регістр тексту", {VK_F8, 4}}};
+static std::atomic<Hot> g_keys[K_COUNT];
+static std::atomic<bool> g_russian{false}, g_typos{false}, g_welcomed{false}, g_autoUpdate{true}, g_capture{false};
+static std::atomic<HWND> g_dlg{0}, g_hello{0};  // вікна налаштувань і довідки
 static std::mutex g_lastMx;
 static std::wstring g_lastOld, g_lastNew;  // останнє виправлення, для пункту меню; лише в пам'яті
 
@@ -121,20 +126,26 @@ static bool hotAllowed(Hot h) {  // звичайна літера без Ctrl ч
     if (h.mods & (1 | 2 | 8)) return true;
     return (h.vk >= VK_F1 && h.vk <= VK_F24) || h.vk == VK_PAUSE || h.vk == VK_SCROLL || h.vk == VK_INSERT;
 }
+static bool sameHot(Hot a, Hot b) { return a.vk && a.vk == b.vk && a.mods == b.mods; }
 static void loadSettings() {
     std::wstring f = g_dir + L"settings.ini";
-    auto hot = [&](const wchar_t* n, DWORD def) {
-        int v = GetPrivateProfileIntW(L"LayoutFix", n, def, f.c_str());
-        Hot h{(DWORD)(v & 255), v >> 8 & 15}; return !h.vk || hotAllowed(h) ? h : Hot{def, 0};
-    };
-    g_undoKey = hot(L"UndoKey", VK_F1); g_pauseKey = hot(L"PauseKey", VK_F2);
-    g_autoUpdate = GetPrivateProfileIntW(L"LayoutFix", L"AutoUpdate", 1, f.c_str()) != 0;
-    g_russian = GetPrivateProfileIntW(L"LayoutFix", L"Russian", 0, f.c_str()) != 0;
+    for (int i = 0; i < K_COUNT; i++) {
+        Hot d = KEYS[i].def;
+        int v = GetPrivateProfileIntW(L"LayoutFix", KEYS[i].ini, d.vk | d.mods << 8, f.c_str());
+        Hot h{(DWORD)(v & 255), v >> 8 & 15};
+        if (h.vk && !hotAllowed(h)) h = d;
+        for (int j = 0; j < i; j++) if (sameHot(h, g_keys[j])) h = Hot{0, 0};  // клавішу вже зайнято раніше
+        g_keys[i] = h;
+    }
+    auto flag = [&](const wchar_t* n, int def) { return GetPrivateProfileIntW(L"LayoutFix", n, def, f.c_str()) != 0; };
+    g_autoUpdate = flag(L"AutoUpdate", 1); g_russian = flag(L"Russian", 0); g_typos = flag(L"Typos", 0); g_welcomed = flag(L"Welcomed", 0);
 }
 static bool saveSettings() {
-    std::wstring f = g_dir + L"settings.ini"; Hot u = g_undoKey, p = g_pauseKey;
-    auto put = [&](const wchar_t* n, int v) { return WritePrivateProfileStringW(L"LayoutFix", n, std::to_wstring(v).c_str(), f.c_str()) != 0; };
-    return put(L"UndoKey", u.vk | u.mods << 8) & put(L"PauseKey", p.vk | p.mods << 8) & put(L"Russian", g_russian) & put(L"AutoUpdate", g_autoUpdate);
+    std::wstring f = g_dir + L"settings.ini"; bool ok = true;
+    auto put = [&](const wchar_t* n, int v) { ok &= WritePrivateProfileStringW(L"LayoutFix", n, std::to_wstring(v).c_str(), f.c_str()) != 0; };
+    for (int i = 0; i < K_COUNT; i++) { Hot h = g_keys[i]; put(KEYS[i].ini, h.vk | h.mods << 8); }
+    put(L"Russian", g_russian); put(L"AutoUpdate", g_autoUpdate); put(L"Typos", g_typos); put(L"Welcomed", g_welcomed);
+    return ok;
 }
 
 static HKL g_last[3];        // останні вживані розкладки EN, UK, RU (кожної може бути кілька)
@@ -178,7 +189,8 @@ static void passwordThread() {
 }
 
 // ---------------------------------------------------------------- worker
-struct Job { Target t; size_t erase; std::wstring text; DWORD delim; HKL hkl; };
+enum JobKind { J_TYPE, J_CONVERT, J_CASE };  // замінити набране; змінити розкладку чи регістр виділеного
+struct Job { Target t; size_t erase; std::wstring text; DWORD delim; HKL hkl; bool hot = false; JobKind kind = J_TYPE; int cyr = L_UK; bool capsOff = false, capsOn = false; };
 static std::mutex g_mx;
 static std::condition_variable g_cv;
 static std::deque<Job> g_jobs;
@@ -193,12 +205,21 @@ static void push(std::vector<INPUT>& v, WORD vk, WORD ch) {
     }
 }
 
+static void tapInsert(std::vector<INPUT>& v, WORD mod) {  // Ctrl+Insert копіює, Shift+Insert вставляє (безпечно і в консолі)
+    std::vector<INPUT> m, k; push(m, mod, 0); push(k, VK_INSERT, 0);
+    for (auto& i : k) i.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+    v.push_back(m[0]); v.insert(v.end(), k.begin(), k.end()); v.push_back(m[1]);
+}
+static void sendAll(std::vector<INPUT>& v) { if (!v.empty()) SendInput((UINT)v.size(), v.data(), sizeof(INPUT)); }
+
 static bool waitLang(const Target& t, int lang, int ms) {
     for (int i = 0; i <= ms; i += 8) { if (prim(current(t)) == lang) return true; Sleep(8); }
     return false;
 }
 
 static std::wstring processName(HWND h) {
+    if (className(h) == L"ApplicationFrameWindow")  // програми з Microsoft Store: справжній процес у внутрішнього вікна
+        if (HWND c = FindWindowExW(h, 0, L"Windows.UI.Core.CoreWindow", 0)) h = c;
     DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
     wchar_t b[MAX_PATH] = L"?"; DWORD n = MAX_PATH;
     if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)) {
@@ -244,25 +265,132 @@ static void switchLang(const Target& t, HKL hkl) {
     diag(t, "FAILED", GetTickCount() - t0);
 }
 
+// ---------------------------------------------------------------- виділений текст
+static bool openClip() { for (int i = 0; i < 20; i++) { if (OpenClipboard(g_main)) return true; Sleep(10); } return false; }
+
+struct ClipCopy {  // вміст буфера обміну користувача, щоб потім повернути
+    std::vector<std::pair<UINT, std::string>> items;
+    bool save() {
+        if (!openClip()) return false;
+        size_t total = 0; bool ok = true;
+        for (UINT f = 0; (f = EnumClipboardFormats(f)) != 0;) {
+            if (f == CF_BITMAP || f == CF_PALETTE || f == CF_METAFILEPICT || f == CF_ENHMETAFILE || f == CF_OWNERDISPLAY || (f >= 0x80 && f <= 0x8F) || (f >= 0x200 && f <= 0x3FF)) continue;
+            HANDLE h = GetClipboardData(f); SIZE_T n = h ? GlobalSize(h) : 0;
+            if (!n) continue;
+            if ((total += n) > (64u << 20)) { ok = false; break; }  // завелике: краще нічого не чіпати
+            if (void* p = GlobalLock(h)) { items.push_back({f, std::string((char*)p, n)}); GlobalUnlock(h); }
+        }
+        CloseClipboard();
+        return ok;
+    }
+    static void put(UINT f, const void* d, size_t n) {
+        HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, n); if (!g) return;
+        memcpy(GlobalLock(g), d, n); GlobalUnlock(g);
+        if (!SetClipboardData(f, g)) GlobalFree(g);
+    }
+    static void hide() {  // не додавати це в журнал буфера обміну (Win+V)
+        DWORD zero = 0;
+        put(RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"), &zero, 4);
+        put(RegisterClipboardFormatW(L"CanIncludeInClipboardHistory"), &zero, 4);
+    }
+    void restore() {
+        if (!openClip()) return;
+        EmptyClipboard();
+        for (auto& i : items) put(i.first, i.second.data(), i.second.size());
+        if (!items.empty()) hide();
+        CloseClipboard();
+    }
+};
+
+// Те саме, але клавішами іншої розкладки: кожен символ окремо.
+static std::wstring convertText(const std::wstring& s, HKL src, HKL dst) {
+    std::vector<std::pair<wchar_t, wchar_t>> map;
+    for (bool sh : {false, true}) for (DWORD sc = 2; sc <= 53; sc++) {
+        if (sc == 14 || sc == 15 || sc == 28 || sc == 29 || sc == 42) continue;
+        std::vector<Key> k{{MapVirtualKeyExW(sc, MAPVK_VSC_TO_VK, src), sc, sh, false, false}};
+        std::wstring a = render(k, src), b = render(k, dst);
+        if (a.size() == 1 && b.size() == 1) map.push_back({a[0], b[0]});
+    }
+    std::wstring r;
+    for (wchar_t c : s) {
+        wchar_t x = c == 0x2019 || c == 0x2BC ? L'\'' : c, y = c;
+        for (auto& m : map) if (m.first == x) { y = m.second; break; }
+        r += y;
+    }
+    return r;
+}
+
+static HKL changeSelection(const Job& j, bool& capsOff) {  // повертає розкладку, на яку перемкнути, або 0
+    ClipCopy keep;
+    if (!keep.save()) return 0;
+    DWORD seq = GetClipboardSequenceNumber();
+    std::vector<INPUT> v; tapInsert(v, VK_LCONTROL); sendAll(v);
+    for (int i = 0; i < 45 && GetClipboardSequenceNumber() == seq; i++) Sleep(10);
+    if (GetClipboardSequenceNumber() == seq) return 0;  // нічого не виділено, буфер не змінився
+    Sleep(20);
+    std::wstring s; bool lineCopy = false;
+    if (openClip()) {
+        if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) if (auto* p = (const wchar_t*)GlobalLock(h)) { s.assign(p, wcsnlen(p, GlobalSize(h) / 2)); GlobalUnlock(h); }
+        lineCopy = IsClipboardFormatAvailable(RegisterClipboardFormatW(L"vscode-editor-data"));
+        CloseClipboard();
+    }
+    bool excel = j.t.cls == L"XLMAIN";
+    if (excel) while (!s.empty() && (s.back() == L'\n' || s.back() == L'\r')) s.pop_back();
+    bool nl = s.find_first_of(L"\r\n") != s.npos, tab = s.find(L'\t') != s.npos;
+    // VS Code без виділення копіює весь рядок; в Excel діапазон клітинок одним текстом не замінити
+    if (s.empty() || s.size() > 100000 || (lineCopy && s.back() == L'\n') || (excel && (nl || tab))) { keep.restore(); return 0; }
+    HKL to = 0; std::wstring out;
+    if (j.kind == J_CASE) out = wide(Engine::nextCase(u16(s), &capsOff));
+    else {
+        size_t la = 0, cy = 0; bool uk = false, ru = false;
+        for (char16_t c : u16(s)) {
+            char16_t l = low(c); la += latin(l); cy += cyr(l);
+            if (l == u'і' || l == u'ї' || l == u'є' || l == u'ґ') uk = true;
+            if (l == u'ы' || l == u'ъ' || l == u'э' || l == u'ё') ru = true;
+        }
+        int src = la >= cy ? L_EN : uk ? L_UK : ru && ours(L_RU) ? L_RU : j.cyr, dst = src == L_EN ? j.cyr : L_EN;
+        HKL a = layoutFor(src), b = layoutFor(dst);
+        if (la + cy && a && b) { out = convertText(s, a, b); to = b; }
+    }
+    if (out.empty() || out == s) { keep.restore(); return 0; }
+    v.clear();
+    if (!nl && !tab && out.size() <= 1000) {
+        for (wchar_t c : out) push(v, 0, c);
+        sendAll(v);
+    } else if (openClip()) {  // кілька рядків: вставити, бо набраний Enter міг би надіслати повідомлення
+        EmptyClipboard(); ClipCopy::put(CF_UNICODETEXT, out.c_str(), (out.size() + 1) * 2); ClipCopy::hide(); CloseClipboard();
+        tapInsert(v, VK_LSHIFT); sendAll(v); Sleep(350);
+    }
+    keep.restore();
+    return to;
+}
+
+static std::atomic<bool> g_capsCleared{false};
 static void worker() {
     for (;;) {
         Job j;
         { std::unique_lock<std::mutex> l(g_mx); g_cv.wait(l, [] { return !g_jobs.empty(); }); j = g_jobs.front(); g_jobs.pop_front(); }
         std::vector<INPUT> v;
-        // Якщо затиснуті Ctrl, Alt чи Win (сполучення для скасування), спершу їх відпустити.
+        // Якщо затиснуті Ctrl, Alt чи Win (сполучення), спершу їх відпустити. Shift - лише після гарячої клавіші.
         auto dn = [](int k) { return (GetAsyncKeyState(k) & 0x8000) != 0; };
         if (dn(VK_MENU) || dn(VK_LWIN) || dn(VK_RWIN)) push(v, 0xE8, 0);  // щоб Alt не відкрив меню програми
-        for (WORD k : {VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN})
-            if (dn(k)) {
+        for (WORD k : {VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN, VK_LSHIFT, VK_RSHIFT})
+            if (dn(k) && (j.hot || (k != VK_LSHIFT && k != VK_RSHIFT))) {
                 INPUT i{}; i.type = INPUT_KEYBOARD; i.ki.wVk = k; i.ki.wScan = (WORD)MapVirtualKeyW(k, MAPVK_VK_TO_VSC);
-                i.ki.dwFlags = KEYEVENTF_KEYUP | (k == VK_LCONTROL || k == VK_LMENU ? 0 : KEYEVENTF_EXTENDEDKEY);
+                i.ki.dwFlags = KEYEVENTF_KEYUP | (k == VK_LCONTROL || k == VK_LMENU || k == VK_LSHIFT || k == VK_RSHIFT ? 0 : KEYEVENTF_EXTENDEDKEY);
                 i.ki.dwExtraInfo = MAGIC; v.push_back(i);
             }
-        for (size_t i = 0; i < j.erase; i++) push(v, VK_BACK, 0);
-        for (wchar_t c : j.text) push(v, 0, c);
-        if (j.delim) push(v, (WORD)j.delim, 0);
-        SendInput((UINT)v.size(), v.data(), sizeof(INPUT));  // одним пакетом, щоб нічого не вклинилося
-        switchLang(j.t, j.hkl);
+        if (j.kind == J_TYPE) {
+            for (size_t i = 0; i < j.erase; i++) push(v, VK_BACK, 0);
+            for (wchar_t c : j.text) push(v, 0, c);
+            if (j.delim) push(v, (WORD)j.delim, 0);
+            sendAll(v);  // одним пакетом, щоб нічого не вклинилося
+            switchLang(j.t, j.hkl);
+        } else {
+            sendAll(v);
+            if (HKL to = changeSelection(j, j.capsOff)) switchLang(j.t, to);
+        }
+        if (j.capsOff && j.capsOn) { v.clear(); push(v, VK_CAPITAL, 0); sendAll(v); g_capsCleared = true; }
         PostThreadMessageW(g_hookThread, WM_DONE, 0, 0);
         PostMessageW(g_main, WM_REFRESH, 0, 0);
     }
@@ -275,13 +403,16 @@ static std::vector<Key> g_buf, g_prev;
 static bool g_frag, g_prevFrag, g_caps, g_shift, g_ctrl, g_alt, g_ralt, g_win;
 static int g_wordLang;
 static HWND g_window;
+static std::set<std::wstring> g_apps;       // програми, де нічого не робити (малими літерами)
+static bool g_skipApp;                      // активна саме така програма
 static std::deque<Ev> g_held;
 static HHOOK g_kb;
 static bool g_noMid;      // після F1 не чіпати це слово
+static bool g_manual;     // слово змінено вручну: теж не чіпати, але й у винятки не додавати
 static HKL g_midSrc;      // слово вже виправлене посередині; тут попередня розкладка
 struct Last { bool on = false; Target t; std::wstring old, neu; HKL src = 0; } g_undo;
 
-static void reset(bool frag) { g_buf.clear(); g_prev.clear(); g_frag = frag; g_undo.on = g_noMid = false; g_midSrc = 0; }
+static void reset(bool frag) { g_buf.clear(); g_prev.clear(); g_frag = frag; g_undo.on = g_noMid = g_manual = false; g_midSrc = 0; }
 
 static DWORD g_busySince;
 static void submit(Job j) {
@@ -318,7 +449,35 @@ static std::vector<Engine::Cand> candidates(const std::vector<Key>& keys, int la
         if (dst != lang && ours(dst)) if (HKL h = layoutFor(dst)) c.push_back({dst, u16(render(keys, h))});
     return c;
 }
-static std::wstring wide(const WStr& s) { return std::wstring(s.begin(), s.end()); }
+
+static std::wstring lower(std::wstring s) { CharLowerBuffW(&s[0], (DWORD)s.size()); return s; }
+
+// Гаряча клавіша для щойно набраного слова або, якщо його немає, для виділеного тексту.
+static void manual(JobKind kind) {
+    Target t = target();
+    if (isPassword(t.focus) || passwordState() == 1) return;
+    HKL cur = current(t); int lang = prim(cur); g_undo.on = false;
+    bool ended = g_buf.empty();  // слово вже закінчене пробілом
+    std::vector<Key> keys = ended ? g_prev : g_buf;
+    Job j; j.t = t; j.hot = true; j.kind = kind; j.cyr = ours(g_lastCyr) ? g_lastCyr : L_UK; j.hkl = cur; j.capsOn = g_caps;
+    if (keys.empty() || lang != g_wordLang || !ours(lang)) { reset(true); submit(j); return; }
+    std::wstring now = render(keys, cur), out;
+    if (now.size() != keys.size()) { reset(true); return; }
+    if (kind == J_CONVERT) {
+        HKL h = layoutFor(lang == L_EN ? j.cyr : L_EN);
+        out = h ? render(keys, h) : L"";
+        if (out.empty()) return;
+        j.hkl = h; g_wordLang = prim(h); if (g_wordLang != L_EN) g_lastCyr = g_wordLang;
+    } else {
+        out = wide(Engine::nextCase(u16(now), &j.capsOff));
+        for (size_t i = 0; i < keys.size(); i++) if (out[i] != now[i]) { keys[i].shift = isUp(out[i]); keys[i].caps = false; }
+        if (render(keys, cur) != out) { reset(true); keys.clear(); }
+    }
+    g_midSrc = 0; g_noMid = g_manual = true;  // людина вирішила сама: до кінця слова не втручатися
+    (ended ? g_prev : g_buf) = keys;
+    j.kind = J_TYPE; j.erase = now.size() + ended; j.text = out; j.delim = ended ? VK_SPACE : 0;
+    submit(j);
+}
 
 // true: клавішу не пропускати далі.
 static bool handle(const Ev& e) {
@@ -329,33 +488,39 @@ static bool handle(const Ev& e) {
         return true;
     }
     if (g_dlg && GetForegroundWindow() == g_dlg) { reset(false); return false; }  // у своєму вікні нічого не виправляти
-    if (isHot(e, g_pauseKey)) {
+    HWND root = GetForegroundWindow();
+    if (root != g_window) {
+        reset(false); g_window = root;
+        g_skipApp = !g_apps.empty() && g_apps.count(lower(processName(root)));
+    }
+    if (g_skipApp) return false;
+    if (isHot(e, g_keys[K_PAUSE])) {
         g_enabled = !g_enabled; reset(false);
         PostMessageW(g_main, WM_REFRESH, 0, 0);
         return true;
     }
+    if (isHot(e, g_keys[K_CONVERT])) { manual(J_CONVERT); return true; }  // ці дві працюють і на паузі
+    if (isHot(e, g_keys[K_CASE])) { manual(J_CASE); return true; }
     if (!g_enabled) return false;
-    HWND root = GetForegroundWindow();
-    if (root != g_window) { reset(false); g_window = root; }
 
-    if (isHot(e, g_undoKey)) {
+    if (isHot(e, g_keys[K_UNDO])) {
         if (g_midSrc && !g_buf.empty()) {  // слово ще не закінчене: повернути й не чіпати до кінця
             Target t = target(); HKL src = g_midSrc;
             std::wstring now = render(g_buf, current(t)), was = render(g_buf, src);
             g_noMid = true; g_midSrc = 0; g_wordLang = prim(src);
             remember(was, now);
-            submit(Job{t, now.size(), was, 0, src});
+            submit(Job{t, now.size(), was, 0, src, true});
             return true;
         }
         if (g_undo.on) {
             Last u = g_undo;
             except(u.old);
             reset(false);
-            submit(Job{u.t, u.neu.size() + 1, u.old, VK_SPACE, u.src});
+            submit(Job{u.t, u.neu.size() + 1, u.old, VK_SPACE, u.src, true});
             return true;
         }
         // Скасовувати нічого: F1 віддаємо програмі, а сполучення (Ctrl+Q) ні, щоб не закрити її випадково.
-        if (g_undoKey.load().mods) return true;
+        if (g_keys[K_UNDO].load().mods) return true;
     }
     bool altgr = g_ralt;
     if ((g_ctrl || g_alt || g_win) && !altgr) {
@@ -363,7 +528,7 @@ static bool handle(const Ev& e) {
         return false;
     }
     if (e.vk == VK_SPACE || e.vk == VK_RETURN || e.vk == VK_TAB) {
-        std::vector<Key> keys = g_buf; bool frag = g_frag, keep = g_noMid; HKL midSrc = g_midSrc;
+        std::vector<Key> keys = g_buf; bool frag = g_frag, keep = g_noMid, byHand = g_manual; HKL midSrc = g_midSrc;
         reset(false);
         if (e.vk == VK_SPACE) { g_prev = keys; g_prevFrag = frag; }
         if (keys.empty()) return false;
@@ -372,6 +537,7 @@ static bool handle(const Ev& e) {
         if (lang != g_wordLang) { g_prev.clear(); return false; }  // мову змінили посеред слова
         if (isPassword(t.focus) || passwordState() == 1) return false;
         std::wstring old = render(keys, cur);
+        if (byHand) return false;
         if (keep) { except(old); remember(old, L""); return false; }
         if (!ours(lang)) return false;
         auto cand = candidates(keys, lang);
@@ -388,6 +554,15 @@ static bool handle(const Ev& e) {
         if (midSrc) remember(render(keys, midSrc), old);
         if (midSrc && e.vk == VK_SPACE) {  // щоб F1 спрацював і для слова, виправленого посередині
             g_undo.on = true; g_undo.t = t; g_undo.old = render(keys, midSrc); g_undo.neu = old; g_undo.src = midSrc;
+        }
+        // Лише після пробілу: Enter часто надсилає повідомлення, і скасувати вже не вийшло б.
+        WStr good;
+        if (g_typos && e.vk == VK_SPACE && !frag && E_->fixTypo(u16(old), lang, good)) {
+            g_prev.clear();  // натиснуті клавіші вже не відповідають тексту
+            g_undo.on = true; g_undo.t = t; g_undo.old = old; g_undo.neu = wide(good); g_undo.src = cur;
+            remember(old, wide(good));
+            submit(Job{t, old.size(), wide(good), VK_SPACE, cur});
+            return true;
         }
         return false;
     }
@@ -481,14 +656,16 @@ static void hookThread() {
     g_kb = SetWindowsHookExW(WH_KEYBOARD_LL, onKey, inst, 0);
     SetTimer(0, 0, 500, 0); DWORD hooked = GetTickCount();
     while (GetMessageW(&m, 0, 0, 0) > 0) {
-        if (!m.hwnd && m.message == WM_DONE) { g_busy = false; replay(); }
+        if (!m.hwnd && m.message == WM_DONE) { if (g_capsCleared.exchange(false)) g_caps = false; g_busy = false; replay(); }
         else if (!m.hwnd && m.message == WM_WORDS) {
             auto* p = (std::unordered_set<WStr>*)m.wParam;
-            E_->words = p[0]; E_->exceptions = p[1]; E_->exceptions.insert(g_session.begin(), g_session.end()); delete[] p;
+            E_->words = p[0]; E_->exceptions = p[1]; E_->exceptions.insert(g_session.begin(), g_session.end());
+            g_apps.clear(); for (auto& a : p[2]) g_apps.insert(wide(a));
+            g_window = 0; delete[] p;
         } else if (!m.hwnd && m.message == WM_TIMER) {
             // Windows може мовчки зняти перехоплення, тому регулярно ставимо його заново.
-            // Запобіжник: клавіатура ніколи не притримується довше ніж 1,5 с.
-            if (g_busy && GetTickCount() - g_busySince > 1500) { g_busy = false; replay(); }
+            // Запобіжник: клавіатура ніколи не притримується довше ніж 2,5 с.
+            if (g_busy && GetTickCount() - g_busySince > 2500) { g_busy = false; replay(); }
             if (!g_busy && g_held.empty() && GetTickCount() - hooked > 15000) {
                 hooked = GetTickCount();
                 g_caps = GetKeyState(VK_CAPITAL) & 1;
@@ -554,28 +731,47 @@ static bool windowElevated(HWND h) {
     return r;
 }
 
+static std::unordered_set<WStr> g_appList;  // те саме, що g_apps, для головного потоку
+static std::wstring g_lastApp;              // остання програма, у якій працювали
+static bool g_appActive;
 static void refresh(bool force = false) {
-    static int lang = -1; static bool en, blocked, told; static HWND last;
+    static int lang = -1; static bool en, blocked, told, skip; static HWND last;
     HWND root = GetForegroundWindow();
     if (root && root != last) {
         last = root;
+        std::wstring p = lower(processName(root)), c = className(root); DWORD pid = 0; GetWindowThreadProcessId(root, &pid);
+        g_appActive = g_appList.count(u16(p)) != 0;
+        if (pid != GetCurrentProcessId() && c != L"Shell_TrayWnd" && c != L"NotifyIconOverflowWindow" && c != L"TopLevelWindowForOverflowXamlIsland" && c != L"Progman" && c != L"WorkerW" && p != L"?")
+            g_lastApp = p;
         bool b = !g_elevated && windowElevated(root);
         if (b != blocked) { blocked = b; force = true; }
         if (b && !told) { told = true; balloon(L"Це вікно запущене від адміністратора, тому виправлення тут не працює. Увімкніть у меню значка «Працювати й у вікнах адміністратора»."); }
     }
     int l = root ? prim(current(target())) : lang;
     if (!l) l = lang > 0 ? lang : L_EN;
-    if (!force && l == lang && en == g_enabled) return;
-    lang = l; en = g_enabled;
+    bool sk = root && g_appActive;
+    if (!force && l == lang && en == g_enabled && sk == skip) return;
+    lang = l; en = g_enabled; skip = sk;
     HICON old = g_nid.hIcon;
-    g_nid.hIcon = makeIcon(lang, en && !blocked);
+    g_nid.hIcon = makeIcon(lang, en && !blocked && !skip);
     g_nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
-    lstrcpynW(g_nid.szTip, !en ? L"LayoutFix: пауза" : blocked ? L"LayoutFix: вікно адміністратора, немає доступу" : L"LayoutFix: працює", 128);
+    lstrcpynW(g_nid.szTip, !en ? L"LayoutFix: пауза" : blocked ? L"LayoutFix: вікно адміністратора, немає доступу" : skip ? L"LayoutFix: вимкнено для цієї програми" : L"LayoutFix: працює", 128);
     if (!Shell_NotifyIconW(NIM_MODIFY, &g_nid)) Shell_NotifyIconW(NIM_ADD, &g_nid);
     if (old) DestroyIcon(old);
 }
 
-static std::unordered_set<WStr> readWords(const std::wstring& path) {
+static WStr norm(int i, const std::wstring& s) {  // 0, 1: слова; 2: назва файлу програми
+    if (i < 2) return Engine::core(u16(s));
+    size_t a = s.find_first_not_of(L" \t\""), b = s.find_last_not_of(L" \t\"");
+    if (a == s.npos) return WStr();
+    std::wstring r = lower(s.substr(a, b - a + 1)); size_t sl = r.find_last_of(L"\\/");
+    if (sl != r.npos) r = r.substr(sl + 1);
+    if (!r.empty() && r.find(L'.') == r.npos) r += L".exe";
+    return u16(r);
+}
+static std::unordered_set<WStr> readWords(int i) {
+    const wchar_t* names[3] = {L"words.txt", L"exceptions.txt", L"apps.txt"};
+    std::wstring path = g_dir + names[i];
     std::unordered_set<WStr> r;
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OPEN_EXISTING, 0, 0);
     if (f == INVALID_HANDLE_VALUE) return r;
@@ -583,33 +779,32 @@ static std::unordered_set<WStr> readWords(const std::wstring& path) {
     std::wstring w(s.size() + 1, 0); w.resize(MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], (int)w.size()));
     w += L'\n'; std::wstring line;
     for (wchar_t c : w) {
-        if (c == 0xFEFF || c == L'\r' || c == L' ' || c == L'\t') continue;
+        if (c == 0xFEFF || c == L'\r' || (i < 2 && (c == L' ' || c == L'\t'))) continue;
         if (c != L'\n') { line += c; continue; }
-        if (!line.empty() && line[0] != L'#') r.insert(Engine::core(u16(line)));
+        if (!line.empty() && line[0] != L'#') r.insert(norm(i, line));
         line.clear();
     }
     r.erase(WStr());
     return r;
 }
 
+static std::wstring listFile(int i) { return g_dir + (i == 2 ? L"apps.txt" : i ? L"exceptions.txt" : L"words.txt"); }
 static void reloadWords() {  // файли перечитуються самі, щойно їх збережено
-    static ULONGLONG seen[2] = {1, 1}; bool ch = false; int i = 0;
-    std::wstring names[2] = {g_dir + L"words.txt", g_dir + L"exceptions.txt"};
-    for (auto& p : names) {
-        WIN32_FILE_ATTRIBUTE_DATA a{}; GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &a);
+    static ULONGLONG seen[3] = {1, 1, 1}; bool ch = false;
+    for (int i = 0; i < 3; i++) {
+        WIN32_FILE_ATTRIBUTE_DATA a{}; GetFileAttributesExW(listFile(i).c_str(), GetFileExInfoStandard, &a);
         ULONGLONG t = (ULONGLONG)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime;
         if (t != seen[i]) { seen[i] = t; ch = true; }
-        i++;
     }
     if (!ch) return;
-    auto* s = new std::unordered_set<WStr>[2]{readWords(names[0]), readWords(names[1])};
-    if (!PostThreadMessageW(g_hookThread, WM_WORDS, (WPARAM)s, 0)) { delete[] s; seen[0] = seen[1] = 1; }
+    auto* s = new std::unordered_set<WStr>[3]{readWords(0), readWords(1), readWords(2)};
+    g_appList = s[2]; g_appActive = g_appList.count(u16(lower(processName(GetForegroundWindow())))) != 0;
+    if (!PostThreadMessageW(g_hookThread, WM_WORDS, (WPARAM)s, 0)) { delete[] s; seen[0] = seen[1] = seen[2] = 1; }
 }
 
-static std::wstring listFile(int i) { return g_dir + (i ? L"exceptions.txt" : L"words.txt"); }
 static bool writeWords(int i, const std::unordered_set<WStr>& set) {
     std::vector<WStr> v(set.begin(), set.end()); std::sort(v.begin(), v.end());
-    std::wstring w = i ? L"\xFEFF# Слова, які не треба виправляти\r\n" : L"\xFEFF# Мої слова\r\n";
+    std::wstring w = i == 2 ? L"\xFEFF# Програми, де LayoutFix не працює\r\n" : i ? L"\xFEFF# Слова, які не треба виправляти\r\n" : L"\xFEFF# Мої слова\r\n";
     for (auto& x : v) w += wide(x) + L"\r\n";
     std::string u(w.size() * 3 + 1, 0); u.resize(WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &u[0], (int)u.size(), 0, 0));
     std::wstring p = listFile(i), tmp = p + L".tmp"; DWORD n = 0;
@@ -622,11 +817,10 @@ static bool writeWords(int i, const std::unordered_set<WStr>& set) {
 }
 // Додати слово до одного списку (і прибрати з іншого, щоб вони не сперечалися).
 static bool addWord(int i, const std::wstring& word) {
-    WStr c = Engine::core(u16(word));
+    WStr c = norm(i, word);
     if (c.empty()) return false;
-    auto a = readWords(listFile(i)), b = readWords(listFile(!i));
-    a.insert(c);
-    if (b.erase(c)) writeWords(!i, b);
+    auto a = readWords(i); a.insert(c);
+    if (i < 2) { auto b = readWords(!i); if (b.erase(c)) writeWords(!i, b); }
     return writeWords(i, a);
 }
 
@@ -669,12 +863,18 @@ static void setAutostart(bool on) {
     balloon(!ok ? L"Не вдалося змінити автозапуск. Можливо, потрібні права адміністратора." : on ? L"Автозапуск увімкнено." : L"Автозапуск вимкнено.");
 }
 
-enum { C_UNDO = 201, C_PAUSE, C_RU, C_LIST0 = 210, C_LIST1, C_EDIT0 = 220, C_EDIT1, C_ADD0 = 230, C_ADD1, C_DEL0 = 240, C_DEL1, C_HINT = 250 };
+enum { C_KEY0 = 201, C_RU = 206, C_TYPO, C_LIST0 = 210, C_EDIT0 = 220, C_ADD0 = 230, C_DEL0 = 240, C_HINT = 250 };
+static const wchar_t* DENIED = L"Не вдалося зберегти: немає дозволу на запис у теку програми.";
 static void setRussian(bool on) {
     g_russian = on;
-    if (!saveSettings()) balloon(L"Не вдалося зберегти: немає дозволу на запис у теку програми.");
+    if (!saveSettings()) balloon(DENIED);
     else if (on && !layoutFor(L_RU)) balloon(L"Російську ввімкнено, але такої розкладки немає у Windows. Додайте її: Параметри → Час і мова → Мова та регіон.");
     if (g_dlg) CheckDlgButton(g_dlg, C_RU, on ? BST_CHECKED : BST_UNCHECKED);
+}
+static void setTypos(bool on) {
+    g_typos = on;
+    if (!saveSettings()) balloon(DENIED);
+    if (g_dlg) CheckDlgButton(g_dlg, C_TYPO, on ? BST_CHECKED : BST_UNCHECKED);
 }
 #include "settings.h"
 
@@ -683,8 +883,9 @@ static std::atomic<bool> g_updating{false}, g_ready{false}, g_installNow{false};
 static void menu(HWND h) {
     bool as = runKey() || taskExists();
     HMENU m = CreatePopupMenu();
-    AppendMenuW(m, g_enabled ? MF_CHECKED : 0, 1, (L"Увімкнено" + (g_pauseKey.load().vk ? L"\t" + hotName(g_pauseKey) : std::wstring())).c_str());
+    AppendMenuW(m, g_enabled ? MF_CHECKED : 0, 1, (L"Увімкнено" + (g_keys[K_PAUSE].load().vk ? L"\t" + hotName(g_keys[K_PAUSE]) : std::wstring())).c_str());
     AppendMenuW(m, g_russian ? MF_CHECKED : 0, 11, L"Російська мова");
+    AppendMenuW(m, g_typos ? MF_CHECKED : 0, 14, L"Виправляти одруківки");
     AppendMenuW(m, as ? MF_CHECKED : 0, 2, L"Запускати разом із Windows");
     AppendMenuW(m, g_elevated ? MF_CHECKED | MF_GRAYED : 0, 3, L"Працювати й у вікнах адміністратора");
     AppendMenuW(m, MF_SEPARATOR, 0, 0);
@@ -693,7 +894,10 @@ static void menu(HWND h) {
     if (!lo.empty()) AppendMenuW(m, 0, 8, (L"Більше не виправляти «" + show(lo) + (ln.empty() ? L"»" : L"» → «" + show(ln) + L"»")).c_str());
     AppendMenuW(m, 0, 4, L"Додати своє слово…");
     AppendMenuW(m, 0, 5, L"Додати виняток…");
+    std::wstring app = g_lastApp; bool appOff = g_appList.count(u16(app)) != 0;
+    if (!app.empty()) AppendMenuW(m, appOff ? MF_CHECKED : 0, 15, (L"Не працювати в «" + show(app) + L"»").c_str());
     AppendMenuW(m, 0, 10, L"Налаштування…");
+    AppendMenuW(m, 0, 16, L"Довідка");
     AppendMenuW(m, g_diag ? MF_CHECKED : 0, 6, L"Діагностика (без тексту)");
     AppendMenuW(m, MF_SEPARATOR, 0, 0);
     AppendMenuW(m, g_autoUpdate ? MF_CHECKED : 0, 12, L"Оновлювати автоматично");
@@ -710,14 +914,21 @@ static void menu(HWND h) {
     if (c == 5) openSettings(2);
     if (c == 10) openSettings(0);
     if (c == 11) setRussian(!g_russian);
+    if (c == 14) setTypos(!g_typos);
+    if (c == 15) {
+        auto set = readWords(2); if (appOff) set.erase(u16(app)); else set.insert(u16(app));
+        if (!writeWords(2, set)) balloon(DENIED);
+        if (g_dlg) fillList(g_dlg, 2);
+    }
+    if (c == 16) openWelcome();
     if (c == 8) {
         std::wstring t = L"Слово «" + lo + L"» більше не виправлятиметься.";
-        balloon(addWord(1, lo) ? t.c_str() : L"Не вдалося зберегти: немає дозволу на запис у теку програми.");
+        balloon(addWord(1, lo) ? t.c_str() : DENIED);
         std::lock_guard<std::mutex> l(g_lastMx); g_lastOld.clear();
     }
     if (c == 6) { g_diag = !g_diag; if (g_diag) balloon(L"Записую у diagnostics.txt лише назви програм і результат перемикання, без тексту."); }
     if (c == 7) startUpdate(false);
-    if (c == 12) { g_autoUpdate = !g_autoUpdate; if (!saveSettings()) balloon(L"Не вдалося зберегти: немає дозволу на запис у теку програми."); }
+    if (c == 12) { g_autoUpdate = !g_autoUpdate; if (!saveSettings()) balloon(DENIED); }
     if (c == 13) g_installNow = true;
     if (c == 9) DestroyWindow(h);
 }
@@ -814,7 +1025,7 @@ static void updateBody(bool silent) {
     if (sha256(exe) != sum || exe.compare(0, 2, "MZ")) return note(L"Завантажений файл пошкоджений. Працює попередня версія.");
     if (silent) {
         g_ready = true;
-        while (g_autoUpdate && !g_installNow && (idleMs() < IDLE_MS || g_dlg || g_capture)) Sleep(1000);
+        while (g_autoUpdate && !g_installNow && (idleMs() < IDLE_MS || g_dlg || g_hello || g_capture)) Sleep(1000);
         g_ready = false;
         if (!g_autoUpdate && !g_installNow) return;
     }
@@ -903,7 +1114,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int) {
     g_pwEvent = CreateEventW(0, 0, 0, 0); std::thread(passwordThread).detach();
     std::thread(hookThread).detach(); std::thread(worker).detach();
     while (!g_hookThread) Sleep(1);
-    if (wcsstr(args, L"/updated")) balloon(L"Оновлено до версії " LF_VERSION_W L".");
+    if (wcsstr(args, L"/updated")) balloon(L"Оновлено до версії " LF_VERSION_W L". Що нового: меню значка → «Довідка».");
+    if (!g_welcomed) {
+        g_welcomed = true; saveSettings();
+        if (!wcsstr(args, L"/updated")) openWelcome();
+    }
     SetTimer(g_main, 1, 250, 0); SetTimer(g_main, 2, 2000, 0);
 #ifdef LF_TEST
     if (wcsstr(args, L"/update") && !wcsstr(args, L"/updated")) startUpdate(false);
@@ -912,7 +1127,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int) {
 #endif
     MSG m;
     while (GetMessageW(&m, 0, 0, 0) > 0) {
-        if (g_dlg && IsDialogMessageW(g_dlg, &m)) continue;
+        if ((g_dlg && IsDialogMessageW(g_dlg, &m)) || (g_hello && IsDialogMessageW(g_hello, &m))) continue;
         TranslateMessage(&m); DispatchMessageW(&m);
     }
     PostThreadMessageW(g_hookThread, WM_QUIT, 0, 0); Sleep(50);
