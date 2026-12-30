@@ -1,0 +1,6 @@
+*.exe
+*.o
+*.log
+version.h
+version.txt
+data/*.txt

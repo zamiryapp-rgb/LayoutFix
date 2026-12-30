@@ -1,0 +1,29 @@
+# Коли у VERSION з'являється новий номер, збирає програму і публікує випуск.
+name: Release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: release
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          V=$(tr -d ' \r\n' < VERSION)
+          [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Неправильний номер у VERSION: $V"; exit 1; }
+          echo "v=$V" >> "$GITHUB_OUTPUT"
+          if gh release view "v$V" >/dev/null 2>&1; then echo "new=no" >> "$GITHUB_OUTPUT"; else echo "new=yes" >> "$GITHUB_OUTPUT"; fi
+      - run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+      - run: ./build.sh
+      - if: steps.v.outputs.new == 'yes'
+        run: |
+          V=${{ steps.v.outputs.v }}
+          echo "$V $(sha256sum LayoutFix2.exe | cut -d' ' -f1)" > version.txt
+          gh release create "v$V" LayoutFix2.exe version.txt --target "$GITHUB_SHA" --title "LayoutFix $V" --generate-notes --latest
