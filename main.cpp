@@ -1,6 +1,6 @@
 // LayoutFix 2: автовиправлення розкладки EN <-> UK <-> RU для Windows 10/11.
 // Набраний текст не записується на диск і нікуди не передається.
-// Мережа використовується лише тоді, коли в меню натиснуто «Перевірити оновлення».
+// Мережа використовується лише для оновлень: раз на добу (можна вимкнути в меню) або вручну.
 //
 // Потоки:
 //   головний  - значок у треї, меню, файли зі словами;
@@ -95,7 +95,7 @@ static bool ignoreInjected(DWORD flags) { return flags & LLKHF_INJECTED; }
 // ---------------------------------------------------------------- налаштування (settings.ini)
 struct Hot { DWORD vk; int mods; };  // mods: 1 Ctrl, 2 Alt, 4 Shift, 8 Win; vk 0 = немає
 static std::atomic<Hot> g_undoKey{Hot{VK_F1, 0}}, g_pauseKey{Hot{VK_F2, 0}};
-static std::atomic<bool> g_russian{false}, g_capture{false};
+static std::atomic<bool> g_russian{false}, g_autoUpdate{true}, g_capture{false};
 static std::atomic<HWND> g_dlg{0};
 static std::mutex g_lastMx;
 static std::wstring g_lastOld, g_lastNew;  // останнє виправлення, для пункту меню; лише в пам'яті
@@ -128,12 +128,13 @@ static void loadSettings() {
         Hot h{(DWORD)(v & 255), v >> 8 & 15}; return !h.vk || hotAllowed(h) ? h : Hot{def, 0};
     };
     g_undoKey = hot(L"UndoKey", VK_F1); g_pauseKey = hot(L"PauseKey", VK_F2);
+    g_autoUpdate = GetPrivateProfileIntW(L"LayoutFix", L"AutoUpdate", 1, f.c_str()) != 0;
     g_russian = GetPrivateProfileIntW(L"LayoutFix", L"Russian", 0, f.c_str()) != 0;
 }
 static bool saveSettings() {
     std::wstring f = g_dir + L"settings.ini"; Hot u = g_undoKey, p = g_pauseKey;
     auto put = [&](const wchar_t* n, int v) { return WritePrivateProfileStringW(L"LayoutFix", n, std::to_wstring(v).c_str(), f.c_str()) != 0; };
-    return put(L"UndoKey", u.vk | u.mods << 8) & put(L"PauseKey", p.vk | p.mods << 8) & put(L"Russian", g_russian);
+    return put(L"UndoKey", u.vk | u.mods << 8) & put(L"PauseKey", p.vk | p.mods << 8) & put(L"Russian", g_russian) & put(L"AutoUpdate", g_autoUpdate);
 }
 
 static HKL g_last[3];        // останні вживані розкладки EN, UK, RU (кожної може бути кілька)
@@ -677,8 +678,8 @@ static void setRussian(bool on) {
 }
 #include "settings.h"
 
-static void startUpdate();
-static std::atomic<bool> g_updating{false};
+static void startUpdate(bool silent);
+static std::atomic<bool> g_updating{false}, g_ready{false}, g_installNow{false};
 static void menu(HWND h) {
     bool as = runKey() || taskExists();
     HMENU m = CreatePopupMenu();
@@ -695,7 +696,9 @@ static void menu(HWND h) {
     AppendMenuW(m, 0, 10, L"Налаштування…");
     AppendMenuW(m, g_diag ? MF_CHECKED : 0, 6, L"Діагностика (без тексту)");
     AppendMenuW(m, MF_SEPARATOR, 0, 0);
-    AppendMenuW(m, g_updating ? MF_GRAYED : 0, 7, L"Перевірити оновлення (версія " LF_VERSION_W L")");
+    AppendMenuW(m, g_autoUpdate ? MF_CHECKED : 0, 12, L"Оновлювати автоматично");
+    if (g_ready) AppendMenuW(m, 0, 13, L"Встановити оновлення зараз");
+    else AppendMenuW(m, g_updating ? MF_GRAYED : 0, 7, L"Перевірити оновлення (версія " LF_VERSION_W L")");
     AppendMenuW(m, 0, 9, L"Вихід");
     POINT p; GetCursorPos(&p); SetForegroundWindow(h);
     int c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, h, 0);
@@ -713,7 +716,9 @@ static void menu(HWND h) {
         std::lock_guard<std::mutex> l(g_lastMx); g_lastOld.clear();
     }
     if (c == 6) { g_diag = !g_diag; if (g_diag) balloon(L"Записую у diagnostics.txt лише назви програм і результат перемикання, без тексту."); }
-    if (c == 7) startUpdate();
+    if (c == 7) startUpdate(false);
+    if (c == 12) { g_autoUpdate = !g_autoUpdate; if (!saveSettings()) balloon(L"Не вдалося зберегти: немає дозволу на запис у теку програми."); }
+    if (c == 13) g_installNow = true;
     if (c == 9) DestroyWindow(h);
 }
 
@@ -780,10 +785,21 @@ static void note(const wchar_t* t) {
 #endif
     SendMessageW(g_main, WM_NOTE, 0, (LPARAM)t); }
 
-static void updateBody() {
+static ULONGLONG g_nextCheck;  // коли перевіряти самостійно
+static std::atomic<bool> g_retry{false};  // не було інтернету: спробувати за годину
+#ifdef LF_TEST
+static const DWORD IDLE_MS = 3000;
+#else
+static const DWORD IDLE_MS = 60000;
+#endif
+static DWORD idleMs() { LASTINPUTINFO i{sizeof i}; return GetLastInputInfo(&i) ? GetTickCount() - i.dwTime : 0; }
+
+// silent: фонове оновлення без запитань. Встановлює, коли хвилину не чіпали клавіатуру й мишу.
+static void updateBody(bool silent) {
+    auto note = [silent](const wchar_t* t) { if (!silent) ::note(t); };
     // version.txt: "2.2.0 <sha256 файлу LayoutFix2.exe>"
     std::string info, exe;
-    if (!httpGet(LF_URL L"/latest/download/version.txt", info, 4096)) return note(L"Не вдалося перевірити оновлення. Перевірте інтернет і спробуйте пізніше.");
+    if (!httpGet(LF_URL L"/latest/download/version.txt", info, 4096)) { g_retry = true; return note(L"Не вдалося перевірити оновлення. Перевірте інтернет і спробуйте пізніше."); }
     size_t sp = info.find(' ');
     std::string ver = info.substr(0, sp), sum = sp == info.npos ? "" : info.substr(sp + 1, 64);
     int a[3], b[3];
@@ -791,11 +807,17 @@ static void updateBody() {
     if (!std::lexicographical_compare(b, b + 3, a, a + 3)) return note(L"У вас найновіша версія " LF_VERSION_W L".");
     std::wstring wv(ver.begin(), ver.end());
 #ifndef LF_TEST
-    if (MessageBoxW(0, (L"Доступна версія " + wv + L" (у вас " LF_VERSION_W L").\n\nЗавантажити й перезапустити програму?").c_str(), APP, MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST) != IDYES) return;
+    if (!silent && MessageBoxW(0, (L"Доступна версія " + wv + L" (у вас " LF_VERSION_W L").\n\nЗавантажити й перезапустити програму?").c_str(), APP, MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST) != IDYES) return;
 #endif
     note(L"Завантажую оновлення…");
     if (!httpGet(LF_URL L"/download/v" + wv + L"/LayoutFix2.exe", exe, 100u << 20)) return note(L"Не вдалося завантажити оновлення. Працює попередня версія.");
     if (sha256(exe) != sum || exe.compare(0, 2, "MZ")) return note(L"Завантажений файл пошкоджений. Працює попередня версія.");
+    if (silent) {
+        g_ready = true;
+        while (g_autoUpdate && !g_installNow && (idleMs() < IDLE_MS || g_dlg || g_capture)) Sleep(1000);
+        g_ready = false;
+        if (!g_autoUpdate && !g_installNow) return;
+    }
     std::wstring neu = g_exe + L".new", old = g_exe + L".old"; DWORD w = 0;
     HANDLE f = CreateFileW(neu.c_str(), GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0, 0);
     bool ok = f != INVALID_HANDLE_VALUE && WriteFile(f, exe.data(), (DWORD)exe.size(), &w, 0) && w == exe.size();
@@ -803,19 +825,35 @@ static void updateBody() {
     // Запущений exe не можна перезаписати, але можна перейменувати.
     if (!ok || !MoveFileExW(g_exe.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         DeleteFileW(neu.c_str());
-        return note(L"Немає дозволу на запис у теку програми. Перенесіть її в іншу теку, наприклад у Документи.");
+        return ::note(L"Є нова версія, але немає дозволу на запис у теку програми. Перенесіть її в іншу теку, наприклад у Документи.");
     }
-    STARTUPINFOW si{sizeof si}; PROCESS_INFORMATION pi; std::wstring cmd = L"\"" + g_exe + L"\" /restart";
+    STARTUPINFOW si{sizeof si}; PROCESS_INFORMATION pi; std::wstring cmd = L"\"" + g_exe + L"\" /restart /updated" + (g_enabled ? L"" : L" /paused");
     if (!MoveFileExW(neu.c_str(), g_exe.c_str(), 0) || !CreateProcessW(g_exe.c_str(), &cmd[0], 0, 0, 0, 0, 0, g_dir.c_str(), &si, &pi)) {
         MoveFileExW(old.c_str(), g_exe.c_str(), MOVEFILE_REPLACE_EXISTING); DeleteFileW(neu.c_str());
         return note(L"Не вдалося запустити нову версію (можливо, завадив антивірус). Повернуто попередню.");
     }
+    // Нова версія чекає, поки ця закриється. Якщо вона одразу впала, повертаємо попередню.
+    bool dead = WaitForSingleObject(pi.hProcess, 3000) == WAIT_OBJECT_0;
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    if (dead) {
+        MoveFileExW(g_exe.c_str(), neu.c_str(), MOVEFILE_REPLACE_EXISTING);
+        MoveFileExW(old.c_str(), g_exe.c_str(), MOVEFILE_REPLACE_EXISTING); DeleteFileW(neu.c_str());
+        return note(L"Нова версія не запустилася. Повернуто попередню.");
+    }
     PostMessageW(g_main, WM_BYE, 0, 0);
 }
-static void startUpdate() {
+static void startUpdate(bool silent) {
     if (g_updating.exchange(true)) return;
-    std::thread([] { updateBody(); g_updating = false; }).detach();
+    g_installNow = false;
+    std::thread([silent] { updateBody(silent); g_updating = false; }).detach();
+}
+static void autoUpdate() {  // викликається кожні 2 с
+    ULONGLONG now = GetTickCount64();
+    if (!g_nextCheck) g_nextCheck = now + 2 * 60 * 1000;  // після запуску дати Windows завантажитися
+    if (g_retry.exchange(false)) g_nextCheck = now + 3600 * 1000;
+    if (!g_autoUpdate || now < g_nextCheck) return;
+    g_nextCheck = now + 24ull * 3600 * 1000;
+    startUpdate(true);
 }
 
 static UINT g_taskbar;
@@ -827,6 +865,7 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 static int tries = 5;  // прибрати попередню версію після оновлення
                 if (tries && DeleteFileW((g_exe + L".old").c_str())) tries = 0; else if (tries) tries--;
                 reloadWords();
+                autoUpdate();
             }
             return 0;
         case WM_REFRESH: refresh(); return 0;
@@ -850,6 +889,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int) {
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tk)) { GetTokenInformation(tk, TokenElevation, &te, sizeof te, &n); g_elevated = te.TokenIsElevated; CloseHandle(tk); }
 
     loadSettings();
+    if (wcsstr(args, L"/paused")) g_enabled = false;
     E_ = new Engine;
     HRSRC r = FindResourceW(0, MAKEINTRESOURCEW(100), RT_RCDATA);
     if (!r || !E_->dict.load((const uint8_t*)LockResource(LoadResource(0, r)), SizeofResource(0, r))) return 1;
@@ -863,9 +903,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int) {
     g_pwEvent = CreateEventW(0, 0, 0, 0); std::thread(passwordThread).detach();
     std::thread(hookThread).detach(); std::thread(worker).detach();
     while (!g_hookThread) Sleep(1);
+    if (wcsstr(args, L"/updated")) balloon(L"Оновлено до версії " LF_VERSION_W L".");
     SetTimer(g_main, 1, 250, 0); SetTimer(g_main, 2, 2000, 0);
 #ifdef LF_TEST
-    if (wcsstr(args, L"/update")) startUpdate();
+    if (wcsstr(args, L"/update") && !wcsstr(args, L"/updated")) startUpdate(false);
+    if (wcsstr(args, L"/auto")) g_nextCheck = 1;
     if (wcsstr(args, L"/settings")) openSettings(0);
 #endif
     MSG m;
