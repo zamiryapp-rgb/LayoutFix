@@ -59,6 +59,7 @@ int main(int argc,char**){ ctrlUndo=argc>1; WNDCLASSW c{};c.lpfnWndProc=P;c.lpsz
   T("UK after RU",0,L"cjywt cdsnbnm ",L"сонце світить ");
   T("typo",0,L"becuase recieve github ",L"because receive github ");
   T("typo UK after layout",0,L"cjywt ljgjvujf lzr.e/ ",L"сонце допомога дякую. ");
+  T("typo everyday",1,L"ghbdn lzr. cmujlys Ghtdsn infgbr ",L"привіт дякую сьогодні Привіт штапик ");
   T("typo undo",0,L"langauge 1",L"langauge ");
   T("manual word",0,L"rnb3",L"кти"); T("manual ended",0,L"rnb 3x",L"кти ч"); T("manual twice",0,L"rnb 33x",L"rnb x"); T("manual keeps",0,L"rnb3 ghbdsn ",L"кти привіт ");
   T("case word",0,L"wINDOW 4x",L"Window x"); T("case mid",0,L"wINDOW4s ",L"Windows ");

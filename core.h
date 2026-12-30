@@ -303,35 +303,55 @@ struct Engine {
                 return true;
             }
         }
-        if (a.size() < 5 || known(lang, a) || dict.freq(lang, a) >= 10) return false;
-        if (lang != L_EN && (dict.form(a) || dict.freq(L_RU, a) >= 20 || dict.freq(L_UK, a) >= 15)) return false;
+        size_t n = a.size();
+        if (n < 4) return false;
+        // Справжні слова не чіпати. Для української вирішує повний словник: часті одруківки
+        // ("скількі") трапляються і в списках частот, тож сама лише частота нічого не доводить.
+        int fa = dict.freq(lang, a), need = 38;
+        if (lang == L_UK) {
+            if (dict.form(a) || words.count(a)) return false;
+            bool ruLetters = a.find_first_of(u"іїєґ'") == WStr::npos;
+            if (ruLetters && dict.freq(L_RU, a) >= 25) return false;  // російське слово
+            need = std::max(need, fa + 13);
+        } else if (fa >= 10 || known(lang, a) || (lang == L_RU && dict.form(a))) return false;
+        if (n == 4 || cap) need = std::max(need, 46);  // коротке або схоже на ім'я: лише дуже часті слова
         double best = 0, second = 0; WStr win;
         auto tryIt = [&](const WStr& w, int bonus) {
             int f = solid(lang, w);
-            if (!f || exceptions.count(w)) return;
+            if (!f || f < need - 8 || exceptions.count(w)) return;
             double v = f + bonus;
             if (w == win) { best = std::max(best, v); return; }
             if (v > best) { second = best; best = v; win = w; } else second = std::max(second, v);
         };
         static const WStr abcEn = u"abcdefghijklmnopqrstuvwxyz", abcUk = u"абвгґдеєжзиіїйклмнопрстуфхцчшщьюя", abcRu = u"абвгдеёжзийклмнопрстуфхцчшщъыьэюя";
         const WStr& abc = lang == L_EN ? abcEn : lang == L_RU ? abcRu : abcUk;
-        size_t n = a.size();
         for (size_t i = 0; i + 1 < n; i++) if (a[i] != a[i + 1]) { WStr w = a; std::swap(w[i], w[i + 1]); tryIt(w, 14); }
-        if (!cap) {  // незнайоме слово з великої літери - часто ім'я чи назва
-            for (size_t i = 0; i < n; i++) {
-                bool twin = (i && a[i] == a[i - 1]) || (i + 1 < n && a[i] == a[i + 1]);
-                bool slip = (i && adjacent(lang, a[i], a[i - 1])) || (i + 1 < n && adjacent(lang, a[i], a[i + 1]));
-                WStr w = a; w.erase(i, 1); if (w.size() >= 4 && (twin || slip) && i) tryIt(w, twin ? 12 : 4);
-            }
-            for (size_t i = 1; i <= n; i++) for (char16_t c : abc) { WStr w = a; w.insert(i, 1, c); tryIt(w, a[i - 1] == c ? 8 : i == n ? -4 : 4); }
-            for (size_t i = 1; i < n; i++) for (char16_t c : abc) if (c != a[i] && adjacent(lang, a[i], c)) { WStr w = a; w[i] = c; tryIt(w, i + 2 >= n ? -4 : 3); }
+        for (size_t i = 1; i < n; i++) {
+            bool twin = a[i] == a[i - 1] || (i + 1 < n && a[i] == a[i + 1]);
+            bool slip = adjacent(lang, a[i], a[i - 1]) || (i + 1 < n && adjacent(lang, a[i], a[i + 1]));
+            if (twin || slip) { WStr w = a; w.erase(i, 1); tryIt(w, twin ? 12 : 3); }
         }
-        if (win.empty() || best < TY_MIN || best - second < TY_GAP) return false;
+        for (size_t i = 1; i <= n; i++) for (char16_t c : abc) { WStr w = a; w.insert(i, 1, c); tryIt(w, a[i - 1] == c ? 8 : i == n ? -6 : 4); }
+        for (size_t i = 0; i < n; i++) for (char16_t c : abc) if (c != a[i]) {
+            bool mix = confusable(a[i], c);
+            if (!mix && (!i || !adjacent(lang, a[i], c))) continue;
+            WStr w = a; w[i] = c; tryIt(w, mix ? 6 : i + 1 == n ? -6 : i + 2 == n ? -2 : 3);
+        }
+        if (win.empty() || best < need || best - second < TY_GAP) return false;
         if (cap) win[0] = upc(win[0]);
         out = old.substr(0, at) + win + old.substr(at + n);
         return true;
     }
-    double TY_MIN = 38, TY_GAP = 12;
+    static bool confusable(char16_t x, char16_t y) {  // плутають на слух або між мовами
+        static const char16_t* sets[] = {u"иіыеэєї", u"оа", u"гґ", u"её", u"зс", u"aeiou"};
+        for (auto set : sets) {
+            bool p = false, q = false;
+            for (auto c = set; *c; c++) { p |= *c == x; q |= *c == y; }
+            if (p && q) return true;
+        }
+        return false;
+    }
+    double TY_GAP = 8;
 
     // Регістр: "пРИВІТ" -> "Привіт"; далі по колу: ПРИВІТ -> привіт -> Привіт -> ПРИВІТ.
     static WStr nextCase(const WStr& s, bool* capsLock = nullptr) {
