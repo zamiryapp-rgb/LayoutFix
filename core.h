@@ -28,15 +28,17 @@ inline char16_t low(char16_t c) {
 inline bool latin(char16_t c) { return c >= u'a' && c <= u'z'; }
 inline bool cyr(char16_t c) { return (c >= 0x430 && c <= 0x45F) || c == 0x491; }
 
-// Файл: "LFD1", далі для EN, UK, RU: n, n*u32 (відсортовані геші), n*u8 (частота*10),
-// далі m (кількість біт), m/8 байтів фільтра Блума з усіма формами українських слів.
+// Файл: "LFD2", далі для EN, UK, RU: n, n*u32 (відсортовані геші), n*u8 (частота*10),
+// далі m (кількість біт), m/8 байтів фільтра Блума з усіма формами українських слів,
+// три моделі сполучень літер (EN, UK, RU) і два фільтри початків слів (EN+UK, RU).
 // Модель сполучень літер: наскільки незнайоме слово схоже на слово цієї мови.
 struct Tri {
     static const int N = 36;  // 0 = межа слова
     std::vector<int16_t> t = std::vector<int16_t>(N * N * N);  // 100*ln(p)
     static int idx(int lang, char16_t c) {
         if (lang == L_EN) return latin(c) ? c - u'a' + 1 : -1;
-        static const WStr abc = u"абвгґдеєжзиіїйклмнопрстуфхцчшщьюя'";
+        static const WStr uk = u"абвгґдеєжзиіїйклмнопрстуфхцчшщьюя'", ru = u"абвгдеёжзийклмнопрстуфхцчшщъыьэюя";
+        const WStr& abc = lang == L_RU ? ru : uk;
         size_t i = abc.find(c); return i == WStr::npos ? -1 : (int)i + 1;
     }
     double prefixScore(int lang, const WStr& w) const { return score(lang, w, false); }
@@ -55,11 +57,12 @@ struct Dict {
     struct Tab { uint32_t n = 0; const uint32_t* h = nullptr; const uint8_t* f = nullptr; };
     Tab en, uk, ru;
     uint32_t bits = 0; const uint8_t* bloom = nullptr;
-    Tri triEn, triUk;
-    uint32_t pbits = 0; const uint8_t* pbloom = nullptr;  // початки відомих слів, 4-8 літер
+    Tri triEn, triUk, triRu;
+    struct Bloom { uint32_t bits = 0; const uint8_t* p = nullptr; } pre[2];  // початки слів, 4-8 літер: EN+UK, RU
+    const Tri& tri(int lang) const { return lang == L_EN ? triEn : lang == L_RU ? triRu : triUk; }
 
     bool load(const uint8_t* p, size_t size) {
-        if (size < 4 || memcmp(p, "LFD1", 4)) return false;
+        if (size < 4 || memcmp(p, "LFD2", 4)) return false;
         p += 4;
         for (Tab* t : {&en, &uk, &ru}) {
             memcpy(&t->n, p, 4); p += 4;
@@ -67,8 +70,8 @@ struct Dict {
             t->f = p; p += (t->n + 3) & ~3u;
         }
         memcpy(&bits, p, 4); bloom = p + 4; p = bloom + bits / 8;
-        for (Tri* t : {&triEn, &triUk}) { memcpy(t->t.data(), p, t->t.size() * 2); p += t->t.size() * 2; }
-        memcpy(&pbits, p, 4); pbloom = p + 4;
+        for (Tri* t : {&triEn, &triUk, &triRu}) { memcpy(t->t.data(), p, t->t.size() * 2); p += t->t.size() * 2; }
+        for (Bloom& b : pre) { memcpy(&b.bits, p, 4); b.p = p + 4; p += 4 + b.bits / 8; }
         return true;
     }
     int freq(int lang, const WStr& w) const {
@@ -80,7 +83,7 @@ struct Dict {
     bool form(const WStr& w) const {  // будь-яка форма слова з повного словника
         return has(bloom, bits, w);
     }
-    bool prefix(const WStr& w) const { return has(pbloom, pbits, w.substr(0, 8)); }
+    bool prefix(int lang, const WStr& w) const { const Bloom& b = pre[lang == L_RU]; return has(b.p, b.bits, w.substr(0, 8)); }
     static bool has(const uint8_t* bl, uint32_t n, const WStr& w) {
         uint64_t h = hash64(w); uint32_t x = (uint32_t)h, y = (uint32_t)(h >> 32) | 1;
         for (int i = 0; i < 9; i++) {
@@ -93,7 +96,7 @@ struct Dict {
 
 struct Engine {
     Dict dict;
-    std::unordered_set<WStr> words, exceptions, shortUk, shortEn;
+    std::unordered_set<WStr> words, exceptions, shortUk, shortEn, shortRu;
 
     Engine() {
         auto fill = [](std::unordered_set<WStr>& s, const char16_t* p) {
@@ -102,6 +105,7 @@ struct Engine {
         };
         fill(shortUk, u"а в з і й о у я є як не на до за по це то чи же ні ти ми ви "
                       u"де ну бо що їх її та от ще вже із зі ок те ті ці би ця їм цю їй аж ту");
+        fill(shortRu, u"а в и к о с у я не на но по до за из от он мы вы ты то же бы да её ее их им ну уж во со ко об ни ли");
         fill(shortEn, u"a i an as at be by do go he if in is it me my no of on or so to up us we ok hi am");
     }
 
@@ -127,6 +131,22 @@ struct Engine {
     }
     int freq(int lang, const WStr& w) const { return wordOf(lang, w) ? dict.freq(lang, w) : 0; }
 
+    const std::unordered_set<WStr>& shorts(int lang) const { return lang == L_EN ? shortEn : lang == L_RU ? shortRu : shortUk; }
+    // Справжнє слово кириличної мови (для захисту від хибних виправлень).
+    bool cyrWord(int lang, const WStr& w) const {
+        return wordOf(lang, w) && (lang == L_UK ? dict.form(w) : dict.freq(L_RU, w) >= 20);
+    }
+
+    // Українська <-> російська: ті самі клавіші, різняться лише кілька літер (і/ы, ї/ъ, є/э).
+    bool shouldFixCyr(const WStr& a, const WStr& b, int src, int dst) const {
+        if (!wordOf(dst, b) || b.size() < a.size()) return false;
+        if (b.size() < 3) return shorts(dst).count(b) && !shorts(src).count(a);
+        int fa = freq(src, a), fb = freq(dst, b);
+        // набране теж трапляється: виправляти, лише якщо відповідник набагато частіший ("мені", а не "мены")
+        if (cyrWord(src, a) ? src == L_UK || fb < 45 || fb - fa < 20 : fa >= 25 && fb - fa < 5) return false;
+        return dst == L_UK ? dict.form(b) || freq(L_UK, b) >= 25 : freq(L_RU, b) >= 25;
+    }
+
     // Через дефіс: обидві частини мають бути словами.
     bool known(int lang, const WStr& w) const {
         if (!wordOf(lang, w)) return false;
@@ -140,26 +160,26 @@ struct Engine {
     // Незнайоме слово (бренд, назва): набране неможливе для своєї мови, а відповідник схожий на справжній.
     double T_DIFF = 2.0, T_MIN = -3.3;
     bool looksLike(const WStr& old, const WStr& a, const WStr& b, int src, int dst) const {
-        if (src == L_RU || b.size() < 5 || !wordOf(dst, b) || b.find(u'-') != WStr::npos) return false;
+        if (b.size() < 5 || !wordOf(dst, b) || b.find(u'-') != WStr::npos) return false;
         size_t up = 0; for (char16_t c : old) up += low(c) != c && c != 0x2019;
         if (up > 1) return false;  // абревіатури та коди
-        const Tri &d = dst == L_EN ? dict.triEn : dict.triUk, &s = src == L_EN ? dict.triEn : dict.triUk;
+        const Tri &d = dict.tri(dst), &s = dict.tri(src);
         double sb = d.score(dst, b), sa = wordOf(src, a) ? s.score(src, a) : -9;
         return sb >= T_MIN && sb - sa >= T_DIFF;
     }
 
     // Посеред слова: жодне слово мови так не починається, а в іншій розкладці це звичайний початок.
     bool shouldFixPrefix(const WStr& old, const WStr& neu, int src, int dst) const {
-        if (src == L_RU || old.size() < 4 || old.size() > 24) return false;
+        if ((src != L_EN && dst != L_EN) || old.size() < 4 || old.size() > 24) return false;
         WStr a, b; size_t up = 0;
         for (char16_t c : old) { a += low(c); up += low(c) != c; }
         for (char16_t c : neu) b += low(c);
         if (up > 1) return false;
-        const Tri &d = dst == L_EN ? dict.triEn : dict.triUk, &s = src == L_EN ? dict.triEn : dict.triUk;
+        const Tri &d = dict.tri(dst), &s = dict.tri(src);
         for (char16_t c : b) if (Tri::idx(dst, c) < 0) return false;
         bool letters = true;
         for (char16_t c : a) letters &= Tri::idx(src, c) > 0;
-        if (letters && dict.prefix(a)) return false;
+        if (letters && dict.prefix(src, a)) return false;
         for (auto* set : {&words, &exceptions})
             for (auto& w : *set) if (w.compare(0, a.size(), a) == 0) return false;
         // знак після справжнього слова: "file.txt", "don't"
@@ -168,7 +188,7 @@ struct Engine {
             if (i >= 2 && freq(src, a.substr(0, i)) >= 25) return false;
         }
         double sb = d.prefixScore(dst, b), sa = letters ? s.prefixScore(src, a) : -9;
-        return dict.prefix(b) ? sb - sa >= P_KNOWN : b.size() >= 5 && sb >= T_MIN && sb - sa >= P_NEW;
+        return dict.prefix(dst, b) ? sb - sa >= P_KNOWN : b.size() >= 5 && sb >= T_MIN && sb - sa >= P_NEW;
     }
     double P_KNOWN = 1.5, P_NEW = 3.0;
 
@@ -183,15 +203,14 @@ struct Engine {
         if (words.count(b)) return true;
         if (!wordOf(dst, b)) return false;
         if (fragment && b.size() < 4) return false;
+        if (src != L_EN && dst != L_EN) return shouldFixCyr(a, b, src, dst);
         if (b.size() < 3) {
             if (src != L_EN && (a == u"шт" || a == u"мм" || a == u"см" || a == u"ш")) return false;  // одиниці
-            const auto &d = dst == L_UK ? shortUk : shortEn, &s = src == L_EN ? shortEn : shortUk;
-            return d.count(b) && !s.count(a);
+            return shorts(dst).count(b) && !shorts(src).count(a);
         }
         int fa = freq(src, a), fb = freq(dst, b);
         bool common = fb >= 45 && fb - fa >= 25;  // "еру" замість "the"
-        if (src == L_UK && !common && a.size() >= 3 && wordOf(L_UK, a) && dict.form(a)) return false;
-        if (src == L_RU && !common && freq(L_UK, a) >= 20) return false;
+        if (src != L_EN && !common && a.size() >= 3 && cyrWord(src, a)) return false;
         if ((fa == 0 || common) && known(dst, b)) return true;
         if (fa == 0) return !fragment && looksLike(old, a, b, src, dst);
         if (common) return false;
@@ -204,5 +223,19 @@ struct Engine {
         if (lit && tail && fb >= 40 && fb - fa >= 8) return true;
         // обидва варіанти трапляються: потрібна велика різниця частот (10 = у 10 разів)
         return fb >= 30 && fa < 35 && fb - fa >= 15;
+    }
+
+    // Кілька можливих мов (наприклад, українська й російська): вибрати кращу. pref - кирилиця, якою писали востаннє.
+    struct Cand { int lang; WStr text; };
+    int choose(const WStr& old, const std::vector<Cand>& c, int src, int pref, bool prefixOnly, bool fragment = false) const {
+        int best = -1; double top = -1e9;
+        for (size_t i = 0; i < c.size(); i++) {
+            if (prefixOnly ? !shouldFixPrefix(old, c[i].text, src, c[i].lang) : !shouldFix(old, c[i].text, src, c[i].lang, fragment)) continue;
+            WStr b = core(c[i].text);
+            bool k = prefixOnly ? dict.prefix(c[i].lang, b) : b.size() < 3 ? shorts(c[i].lang).count(b) != 0 : c[i].lang == L_EN ? known(L_EN, b) : cyrWord(c[i].lang, b);
+            double v = (k ? 100 : 0) + (c[i].lang == pref ? 15 : 0) + (prefixOnly ? 0 : freq(c[i].lang, b));
+            if (v > top) { top = v; best = (int)i; }
+        }
+        return best;
     }
 };
